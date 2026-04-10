@@ -1,0 +1,400 @@
+#!/usr/bin/env python3
+"""
+Telegram Reader — read messages from macOS Telegram app's local encrypted database.
+No bot token, no API, no export needed.
+
+Usage:
+    tg-reader stats                           # DB stats and decryption check
+    tg-reader peers [--limit 50]              # List contacts/chats
+    tg-reader recent [--limit 50] [--minutes 15]  # Recent messages
+    tg-reader chat --peer-id ID [--limit 50]  # Messages from specific chat
+    tg-reader search --query TEXT [--limit 50] # Search messages
+    tg-reader --setup                         # Install dependencies
+"""
+
+import argparse
+import datetime
+import hashlib
+import os
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+# ── Constants ──────────────────────────────────────────────────────────────
+
+TG_GROUP_CONTAINER = Path.home() / "Library/Group Containers/6N38VWS5BX.ru.keepcoder.Telegram/stable"
+DEFAULT_PASSCODE = b"no-matter-key"
+
+# ── Dependency check ──────────────────────────────────────────────────────
+
+def ensure_deps():
+    """Check that required Python packages are available."""
+    missing = []
+    try:
+        import sqlcipher3  # noqa: F401
+    except ImportError:
+        missing.append("sqlcipher3")
+    try:
+        from Cryptodome.Cipher import AES  # noqa: F401
+    except ImportError:
+        missing.append("pycryptodomex")
+    try:
+        import mmh3  # noqa: F401
+    except ImportError:
+        missing.append("mmh3==4.1.0")
+    if missing:
+        print(f"Missing dependencies: {', '.join(missing)}")
+        print(f"Install with: pip install {' '.join(missing)}")
+        print("Or run: tg-reader --setup")
+        sys.exit(1)
+
+
+def setup_deps():
+    """Install dependencies into a local venv."""
+    venv_dir = Path(__file__).parent.parent / ".venv"
+    print(f"Creating venv at {venv_dir}...")
+    subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], check=True)
+    pip = venv_dir / "bin" / "pip"
+    subprocess.run([str(pip), "install", "sqlcipher3", "pycryptodomex", "mmh3==4.1.0"], check=True)
+    print(f"\nDone. Activate with: source {venv_dir}/bin/activate")
+    print("Then run: tg-reader stats")
+
+
+# ── Key decryption ────────────────────────────────────────────────────────
+
+def decrypt_tempkey(key_path: Path, passcode: bytes = DEFAULT_PASSCODE) -> tuple[bytes, bytes]:
+    """Decrypt .tempkeyEncrypted → (db_key, db_salt)."""
+    from Cryptodome.Cipher import AES
+
+    encrypted = key_path.read_bytes()
+    if len(encrypted) != 64:
+        raise ValueError(f"Unexpected key file size: {len(encrypted)} (expected 64)")
+
+    h = hashlib.sha512(passcode).digest()
+    aes_key, aes_iv = h[:32], h[-16:]
+
+    cipher = AES.new(aes_key, AES.MODE_CBC, aes_iv)
+    data = cipher.decrypt(encrypted)
+
+    db_key = data[:32]
+    db_salt = data[32:48]
+
+    # Validate with murmur3
+    import mmh3
+    stored_hash = int.from_bytes(data[48:52], byteorder="little", signed=True)
+    calc_hash = mmh3.hash(db_key + db_salt, seed=-137723950, signed=True)
+    if stored_hash != calc_hash:
+        raise ValueError("Key hash mismatch — Passcode Lock may be enabled. Set TG_LOCAL_PASSCODE env var.")
+
+    return db_key, db_salt
+
+
+# ── Database connection ───────────────────────────────────────────────────
+
+def find_account_dir() -> Path:
+    """Find the first account directory."""
+    for d in TG_GROUP_CONTAINER.iterdir():
+        if d.name.startswith("account-") and d.is_dir():
+            db = d / "postbox" / "db" / "db_sqlite"
+            if db.exists():
+                return d
+    raise FileNotFoundError("No Telegram account database found")
+
+
+def open_db(db_key: bytes, db_salt: bytes, db_path: Path):
+    """Open encrypted database with SQLCipher."""
+    import sqlcipher3
+
+    hex_key = (db_key + db_salt).hex()
+    conn = sqlcipher3.connect(str(db_path))
+
+    # Try the profile that works with Telegram macOS
+    profiles = [
+        # SQLCipher4 raw key with plaintext header (most common for recent Telegram)
+        {
+            "kdf_iter": 1,
+            "cipher_hmac_algorithm": "HMAC_SHA512",
+            "cipher_kdf_algorithm": "PBKDF2_HMAC_SHA512",
+            "cipher_plaintext_header_size": 32,
+            "cipher_default_plaintext_header_size": 32,
+        },
+        # SQLCipher4 raw key without plaintext header
+        {
+            "kdf_iter": 1,
+            "cipher_hmac_algorithm": "HMAC_SHA512",
+            "cipher_kdf_algorithm": "PBKDF2_HMAC_SHA512",
+        },
+        # SQLCipher3 compat
+        {},
+    ]
+
+    for pragmas in profiles:
+        try:
+            conn.close()
+            conn = sqlcipher3.connect(str(db_path))
+            for name, val in pragmas.items():
+                conn.execute(f"PRAGMA {name} = {val}")
+            conn.execute(f"PRAGMA key=\"x'{hex_key}'\"")
+            conn.execute(f"PRAGMA cipher_compatibility = 4")
+            conn.execute("SELECT count(*) FROM sqlite_master")
+            return conn
+        except Exception:
+            continue
+
+    raise RuntimeError("Failed to decrypt database with any cipher profile")
+
+
+# ── Message parsing ───────────────────────────────────────────────────────
+
+def extract_texts(blob: bytes) -> list[str]:
+    """Extract length-prefixed UTF-8 strings from Postbox binary blob."""
+    texts = []
+    i = 0
+    while i < len(blob) - 4:
+        try:
+            str_len = struct.unpack_from('<I', blob, i)[0]
+            if 3 < str_len < 10000 and i + 4 + str_len <= len(blob):
+                s = blob[i + 4:i + 4 + str_len].decode('utf-8', errors='strict')
+                if s.isprintable() and any(c.isalpha() for c in s):
+                    texts.append(s)
+                    i += 4 + str_len
+                    continue
+        except (struct.error, UnicodeDecodeError):
+            pass
+        i += 1
+    return texts
+
+
+def parse_message_key(key: bytes) -> dict:
+    """Parse t7 message key: peer_id(8) + namespace(4) + timestamp(4) + msg_id(4)."""
+    if len(key) < 20:
+        return {}
+    peer_id = struct.unpack_from('>q', key, 0)[0]
+    namespace = struct.unpack_from('>I', key, 8)[0]
+    timestamp = struct.unpack_from('>I', key, 12)[0]
+    msg_id = struct.unpack_from('>I', key, 16)[0]
+    return {"peer_id": peer_id, "namespace": namespace, "timestamp": timestamp, "msg_id": msg_id}
+
+
+def load_peers(conn) -> dict[int, str]:
+    """Load peer names from t2."""
+    peers = {}
+    try:
+        rows = conn.execute("SELECT key, value FROM t2").fetchall()
+        for row in rows:
+            texts = extract_texts(row[1])
+            if texts:
+                name_parts = [t for t in texts[:2] if not t.startswith("http")]
+                peers[row[0]] = " ".join(name_parts) if name_parts else texts[0]
+    except Exception:
+        pass
+    return peers
+
+
+# ── Commands ──────────────────────────────────────────────────────────────
+
+def cmd_stats(conn, _peers, _args):
+    """Show database stats."""
+    tables = conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    print(f"Tables: {len(tables)}")
+    for t in tables:
+        try:
+            count = conn.execute(f"SELECT count(*) FROM {t[0]}").fetchone()[0]
+            print(f"  {t[0]}: {count:,} rows")
+        except Exception as e:
+            print(f"  {t[0]}: error ({e})")
+
+    total = conn.execute("SELECT count(*) FROM t7").fetchone()[0]
+    print(f"\nTotal messages: {total:,}")
+
+    last = conn.execute("SELECT key FROM t7 ORDER BY key DESC LIMIT 1").fetchone()
+    if last:
+        meta = parse_message_key(last[0])
+        if meta.get("timestamp", 0) > 1577836800:
+            dt = datetime.datetime.fromtimestamp(meta["timestamp"])
+            print(f"Most recent: {dt}")
+
+
+def cmd_peers(conn, peers, args):
+    """List peers/contacts."""
+    limit = args.limit or 100
+    items = sorted(peers.items(), key=lambda x: x[0])[:limit]
+    print(f"{'ID':>12}  Name")
+    print(f"{'─' * 12}  {'─' * 40}")
+    for pid, name in items:
+        print(f"{pid:>12}  {name}")
+    print(f"\nTotal peers: {len(peers)}")
+
+
+def cmd_recent(conn, peers, args):
+    """Show recent messages."""
+    limit = args.limit or 50
+    minutes = args.minutes
+    cutoff = int((datetime.datetime.now() - datetime.timedelta(minutes=minutes)).timestamp()) if minutes else 0
+
+    rows = conn.execute("SELECT key, value FROM t7 ORDER BY key DESC LIMIT ?", (limit * 5,)).fetchall()
+    count = 0
+    for row in rows:
+        meta = parse_message_key(row[0])
+        if not meta or meta["timestamp"] < 1577836800:
+            continue
+        if cutoff and meta["timestamp"] < cutoff:
+            continue
+
+        texts = extract_texts(row[1])
+        if not texts:
+            continue
+
+        dt = datetime.datetime.fromtimestamp(meta["timestamp"])
+        peer_name = peers.get(meta["peer_id"], f"peer:{meta['peer_id']}")
+        text = " | ".join(texts[:2])
+        if len(text) > 300:
+            text = text[:300] + "..."
+        print(f"[{dt}] {peer_name}: {text}")
+        count += 1
+        if count >= limit:
+            break
+
+    print(f"\n({count} messages shown)")
+
+
+def cmd_chat(conn, peers, args):
+    """Show messages from a specific chat."""
+    peer_id = args.peer_id
+    limit = args.limit or 50
+
+    # Build key prefix for this peer
+    prefix = struct.pack('>q', peer_id)
+    rows = conn.execute(
+        "SELECT key, value FROM t7 WHERE key >= ? AND key < ? ORDER BY key DESC LIMIT ?",
+        (prefix + b'\x00' * 12, prefix + b'\xff' * 12, limit)
+    ).fetchall()
+
+    peer_name = peers.get(peer_id, f"peer:{peer_id}")
+    print(f"Chat with: {peer_name} (peer_id={peer_id})\n")
+
+    messages = []
+    for row in rows:
+        meta = parse_message_key(row[0])
+        if not meta or meta["timestamp"] < 1577836800:
+            continue
+        texts = extract_texts(row[1])
+        if texts:
+            dt = datetime.datetime.fromtimestamp(meta["timestamp"])
+            text = " | ".join(texts[:2])
+            if len(text) > 300:
+                text = text[:300] + "..."
+            messages.append((dt, text))
+
+    for dt, text in reversed(messages):
+        print(f"[{dt}] {text}")
+
+    print(f"\n({len(messages)} messages shown)")
+
+
+def cmd_search(conn, peers, args):
+    """Search messages by text."""
+    query = args.query.lower()
+    limit = args.limit or 50
+
+    rows = conn.execute("SELECT key, value FROM t7 ORDER BY key DESC LIMIT 5000").fetchall()
+    count = 0
+    for row in rows:
+        meta = parse_message_key(row[0])
+        if not meta or meta["timestamp"] < 1577836800:
+            continue
+
+        texts = extract_texts(row[1])
+        full_text = " ".join(texts).lower()
+        if query not in full_text:
+            continue
+
+        dt = datetime.datetime.fromtimestamp(meta["timestamp"])
+        peer_name = peers.get(meta["peer_id"], f"peer:{meta['peer_id']}")
+        text = " | ".join(texts[:2])
+        if len(text) > 300:
+            text = text[:300] + "..."
+        print(f"[{dt}] {peer_name}: {text}")
+        count += 1
+        if count >= limit:
+            break
+
+    print(f"\n({count} matches found)")
+
+
+# ── Main ──────────────────────────────────────────────────────────────────
+
+def main():
+    parser = argparse.ArgumentParser(description="Read Telegram messages from macOS local database")
+    parser.add_argument("--setup", action="store_true", help="Install dependencies")
+    sub = parser.add_subparsers(dest="command")
+
+    sub.add_parser("stats", help="Database stats")
+
+    p_peers = sub.add_parser("peers", help="List contacts/chats")
+    p_peers.add_argument("--limit", type=int, default=100)
+
+    p_recent = sub.add_parser("recent", help="Recent messages")
+    p_recent.add_argument("--limit", type=int, default=50)
+    p_recent.add_argument("--minutes", type=int, default=None, help="Only show messages from last N minutes")
+
+    p_chat = sub.add_parser("chat", help="Messages from specific chat")
+    p_chat.add_argument("--peer-id", type=int, required=True)
+    p_chat.add_argument("--limit", type=int, default=50)
+
+    p_search = sub.add_parser("search", help="Search messages")
+    p_search.add_argument("--query", required=True)
+    p_search.add_argument("--limit", type=int, default=50)
+
+    args = parser.parse_args()
+
+    if args.setup:
+        setup_deps()
+        return
+
+    if not args.command:
+        parser.print_help()
+        return
+
+    ensure_deps()
+
+    # Find database
+    if not TG_GROUP_CONTAINER.exists():
+        print("Telegram macOS app not found. Is it installed?")
+        sys.exit(1)
+
+    account_dir = find_account_dir()
+    db_path = account_dir / "postbox" / "db" / "db_sqlite"
+    key_path = TG_GROUP_CONTAINER / ".tempkeyEncrypted"
+
+    if not key_path.exists():
+        print(f"Key file not found: {key_path}")
+        sys.exit(1)
+
+    # Get passcode
+    passcode = os.environ.get("TG_LOCAL_PASSCODE", "").encode("utf-8") or DEFAULT_PASSCODE
+
+    # Decrypt and connect
+    print("Decrypting database...", file=sys.stderr)
+    db_key, db_salt = decrypt_tempkey(key_path, passcode)
+    conn = open_db(db_key, db_salt, db_path)
+    print("Connected.\n", file=sys.stderr)
+
+    # Load peers
+    peers = load_peers(conn)
+
+    # Dispatch command
+    commands = {
+        "stats": cmd_stats,
+        "peers": cmd_peers,
+        "recent": cmd_recent,
+        "chat": cmd_chat,
+        "search": cmd_search,
+    }
+    commands[args.command](conn, peers, args)
+    conn.close()
+
+
+if __name__ == "__main__":
+    main()
